@@ -1,0 +1,475 @@
+name: Build REEL Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Capacitor 8 Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v7
+
+      - name: Node.js 22 설정 (Capacitor 8 필수)
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: JDK 21 설정 (AGP 8.13 / Capacitor 8)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Android SDK 권한 및 임시 폴더 정리
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sudo mkdir -p "$SDK_DIR" "$HOME/.android"
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.android"
+          sudo chmod -R u+rwX "$HOME/.android"
+          touch "$HOME/.android/repositories.cfg"
+          sudo chown "$(id -u):$(id -g)" "$SDK_DIR"
+          sudo chmod u+rwx "$SDK_DIR"
+          find "$SDK_DIR" -mindepth 1 -maxdepth 1 ! -name ndk -exec sudo chown -R "$(id -u):$(id -g)" {} + 2>/dev/null || true
+          find "$SDK_DIR" -mindepth 1 -maxdepth 1 ! -name ndk -exec sudo chmod -R u+rwX {} + 2>/dev/null || true
+          rm -rf "$SDK_DIR/.installer" "$SDK_DIR/.temp" "$SDK_DIR/platforms/android-36/.installer" "$SDK_DIR/build-tools/36.0.0/.installer" 2>/dev/null || true
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Android API 36 플랫폼 및 Build-Tools 확인
+        run: |
+          SDK_DIR="${ANDROID_HOME}"
+          mkdir -p "$SDK_DIR/licenses"
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR/cmdline-tools"/*/bin/sdkmanager \
+            "$SDK_DIR/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager를 찾을 수 없습니다. (SDK 경로: $SDK_DIR)"
+            exit 1
+          fi
+          echo "사용할 sdkmanager: $SDKMANAGER"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+          set -o pipefail
+          MISSING=""
+          if [ ! -f "$SDK_DIR/platforms/android-36/android.jar" ]; then
+            MISSING="$MISSING platforms;android-36"
+          fi
+          if [ ! -d "$SDK_DIR/build-tools/36.0.0" ]; then
+            MISSING="$MISSING build-tools;36.0.0"
+          fi
+          if [ ! -x "$SDK_DIR/platform-tools/adb" ]; then
+            MISSING="$MISSING platform-tools"
+          fi
+          if [ -n "$MISSING" ]; then
+            echo "누락된 Android SDK 패키지 설치:$MISSING"
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" $MISSING
+          else
+            echo "Android API 36 · Build-Tools 36.0.0 · Platform-Tools가 이미 설치되어 있습니다."
+          fi
+
+      - name: index.html 확인 및 Capacitor 프로젝트 파일 준비
+        run: |
+          if [ ! -f index.html ]; then
+            echo "::error::저장소 루트(최상위 폴더)에 index.html 파일이 없습니다."
+            exit 1
+          fi
+          rm -rf www
+          mkdir -p www
+          cp index.html www/index.html
+          cat <<'JSON' > package.json
+          {
+            "name": "reel-unlimited",
+            "version": "1.0.0",
+            "private": true,
+            "description": "REEL Unlimited TMDB & 3D Blu-ray Case Collection"
+          }
+          JSON
+          cat <<'JSON' > capacitor.config.json
+          {
+            "appId": "com.reel.unlimited",
+            "appName": "REEL",
+            "webDir": "www",
+            "android": {
+              "allowMixedContent": true
+            }
+          }
+          JSON
+
+      - name: Capacitor 8 설치 및 Android 프로젝트 생성
+        run: |
+          node -v
+          npm -v
+          java -version
+          npm install --no-audit --no-fund @capacitor/core@8 @capacitor/android@8
+          npm install --no-audit --no-fund -D @capacitor/cli@8
+          if [ -d android ]; then
+            echo "기존 android 폴더를 정리하고 새로 생성합니다."
+            rm -rf android
+          fi
+          npx cap add android
+
+      - name: 네트워크·진동 권한 추가 (TMDB 조회 및 햅틱용)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest_path.exists():
+              raise SystemExit("::error::AndroidManifest.xml 파일을 찾을 수 없습니다.")
+          text = manifest_path.read_text(encoding="utf-8")
+          if "<application" not in text:
+              raise SystemExit("::error::AndroidManifest.xml에서 <application 태그를 찾을 수 없습니다.")
+          entries = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.VIBRATE" />',
+          ]
+          missing = [e for e in entries if e not in text]
+          if missing:
+              block = "\n    " + "\n    ".join(missing) + "\n\n    <application"
+              text = text.replace("<application", block, 1)
+              manifest_path.write_text(text, encoding="utf-8")
+              print("AndroidManifest.xml 권한 추가 완료:", len(missing))
+          else:
+              print("모든 권한이 이미 포함되어 있습니다.")
+          PY
+
+      - name: 네이티브 Android 햅틱 브리지 주입 (MainActivity.java)
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          java_root = Path("android/app/src/main/java")
+          matches = list(java_root.rglob("MainActivity.java"))
+          if matches:
+              main_path = matches[0]
+              old_text = main_path.read_text(encoding="utf-8")
+              pkg_match = re.search(r"^\s*package\s+([\w.]+)\s*;", old_text, re.M)
+              pkg_name = pkg_match.group(1) if pkg_match else "com.reel.unlimited"
+          else:
+              pkg_name = "com.reel.unlimited"
+              main_path = java_root / "com" / "reel" / "unlimited" / "MainActivity.java"
+              main_path.parent.mkdir(parents=True, exist_ok=True)
+
+          source = r"""
+          package __PACKAGE__;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.media.AudioAttributes;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationAttributes;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.os.VibratorManager;
+          import android.provider.Settings;
+          import android.view.HapticFeedbackConstants;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  attachReelHaptics();
+              }
+
+              private void attachReelHaptics() {
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          WebView webView = getBridge().getWebView();
+                          webView.setHapticFeedbackEnabled(true);
+                          webView.addJavascriptInterface(new ReelHapticsBridge(this, webView), "ReelHaptics");
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private static final class ReelHapticsBridge {
+                  private final Context context;
+                  private final WebView webView;
+
+                  ReelHapticsBridge(Context context, WebView webView) {
+                      this.context = context.getApplicationContext();
+                      this.webView = webView;
+                  }
+
+                  private Vibrator getVibrator() {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                          return vm != null ? vm.getDefaultVibrator() : null;
+                      }
+                      return (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+                  }
+
+                  private void vibrateWithUsageMedia(Vibrator vibrator, VibrationEffect effect) {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          VibrationAttributes attrs = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA);
+                          vibrator.vibrate(effect, attrs);
+                      } else {
+                          AudioAttributes attrs = new AudioAttributes.Builder()
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .build();
+                          vibrator.vibrate(effect, attrs);
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String trigger(String level, String mode) {
+                      try {
+                          if ("off".equals(level)) {
+                              return "ok:off";
+                          }
+                          int ms = 34;
+                          int amp = 195;
+                          if ("light".equals(level)) {
+                              ms = 20;
+                              amp = 120;
+                          } else if ("heavy".equals(level)) {
+                              ms = 52;
+                              amp = 255;
+                          }
+
+                          if ("view".equals(mode)) {
+                              final int feedbackConstant;
+                              if ("light".equals(level)) {
+                                  feedbackConstant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                                      ? HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                                      : HapticFeedbackConstants.CLOCK_TICK;
+                              } else if ("heavy".equals(level)) {
+                                  feedbackConstant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                                      ? HapticFeedbackConstants.CONFIRM
+                                      : HapticFeedbackConstants.LONG_PRESS;
+                              } else {
+                                  feedbackConstant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                                      ? HapticFeedbackConstants.SEGMENT_TICK
+                                      : HapticFeedbackConstants.VIRTUAL_KEY;
+                              }
+                              webView.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      try {
+                                          webView.setHapticFeedbackEnabled(true);
+                                          webView.performHapticFeedback(feedbackConstant, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                                      } catch (Exception ignored) {
+                                      }
+                                  }
+                              });
+                              return "ok:view";
+                          }
+
+                          Vibrator vibrator = getVibrator();
+                          if (vibrator == null || !vibrator.hasVibrator()) {
+                              return "no_vibrator";
+                          }
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              boolean hasAmp = vibrator.hasAmplitudeControl();
+                              VibrationEffect effect;
+                              if ("waveform".equals(mode)) {
+                                  long pulse1 = "light".equals(level) ? 10L : ("heavy".equals(level) ? 20L : 14L);
+                                  long pulse2 = "light".equals(level) ? 14L : ("heavy".equals(level) ? 30L : 22L);
+                                  long[] timings = new long[]{0L, pulse1, 18L, pulse2};
+                                  if (hasAmp) {
+                                      int amp1 = Math.max(40, Math.round(amp * 0.65f));
+                                      int[] amps = new int[]{0, amp1, 0, amp};
+                                      effect = VibrationEffect.createWaveform(timings, amps, -1);
+                                  } else {
+                                      effect = VibrationEffect.createWaveform(timings, -1);
+                                  }
+                              } else {
+                                  effect = VibrationEffect.createOneShot(ms, hasAmp ? amp : VibrationEffect.DEFAULT_AMPLITUDE);
+                              }
+                              vibrateWithUsageMedia(vibrator, effect);
+                              return "ok:" + ("waveform".equals(mode) ? "waveform" : "direct");
+                          } else {
+                              vibrator.vibrate(ms);
+                              return "ok:legacy";
+                          }
+                      } catch (Exception e) {
+                          return "err:" + e.getClass().getSimpleName();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String getInfo() {
+                      boolean hasVibrator = false;
+                      boolean hasAmp = false;
+                      int ringerMode = -1;
+                      int touchEnabled = -1;
+                      try {
+                          Vibrator v = getVibrator();
+                          hasVibrator = v != null && v.hasVibrator();
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && v != null) {
+                              hasAmp = v.hasAmplitudeControl();
+                          }
+                      } catch (Exception ignored) {
+                      }
+                      try {
+                          AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                          if (am != null) ringerMode = am.getRingerMode();
+                      } catch (Exception ignored) {
+                      }
+                      try {
+                          touchEnabled = Settings.System.getInt(context.getContentResolver(), Settings.System.HAPTIC_FEEDBACK_ENABLED, -1);
+                      } catch (Exception ignored) {
+                      }
+                      return "{\"hasVibrator\":" + hasVibrator
+                          + ",\"hasAmp\":" + hasAmp
+                          + ",\"sdk\":" + Build.VERSION.SDK_INT
+                          + ",\"ringerMode\":" + ringerMode
+                          + ",\"touchFeedbackEnabled\":" + touchEnabled + "}";
+                  }
+
+                  @JavascriptInterface
+                  public void openSoundSettings() {
+                      try {
+                          Intent intent = new Intent(Settings.ACTION_SOUND_SETTINGS);
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          context.startActivity(intent);
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+          }
+          """.lstrip("\n").replace("__PACKAGE__", pkg_name)
+          main_path.write_text(source, encoding="utf-8")
+          print("MainActivity.java 네이티브 햅틱 브리지 주입 완료:", main_path)
+          PY
+
+      - name: REEL 커스텀 블루레이 케이스 앱 아이콘(Adaptive Icon) 적용
+        run: |
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/mipmap-anydpi-v26
+          cat <<'XML' > android/app/src/main/res/drawable/reel_icon_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#F7F7F5"
+                  android:pathData="M0,0h108v108h-108z" />
+          </vector>
+          XML
+          cat <<'XML' > android/app/src/main/res/drawable/reel_icon_fg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#240A1834"
+                  android:pathData="M38,30 H70 A5,5 0 0,1 75,35 V77 A5,5 0 0,1 70,82 H38 A5,5 0 0,1 33,77 V35 A5,5 0 0,1 38,30 Z" />
+              <path
+                  android:fillColor="#0B5FC7"
+                  android:pathData="M38,28 H70 A5,5 0 0,1 75,33 V75 A5,5 0 0,1 70,80 H38 A5,5 0 0,1 33,75 V33 A5,5 0 0,1 38,28 Z" />
+              <path
+                  android:fillColor="#1875E2"
+                  android:pathData="M38,28 H70 A5,5 0 0,1 75,33 V37.5 H33 V33 A5,5 0 0,1 38,28 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#33000000"
+                  android:strokeWidth="0.9"
+                  android:pathData="M33,37.5 H75" />
+              <path
+                  android:fillColor="#29000000"
+                  android:pathData="M38,28 A5,5 0 0,0 33,33 V75 A5,5 0 0,0 38,80 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#38FFFFFF"
+                  android:strokeWidth="0.9"
+                  android:pathData="M38,29 V79" />
+              <path
+                  android:fillColor="#E6FFFFFF"
+                  android:pathData="M49.1,31.9 H61.9 A1.1,1.1 0 0,1 63,33 A1.1,1.1 0 0,1 61.9,34.1 H49.1 A1.1,1.1 0 0,1 48,33 A1.1,1.1 0 0,1 49.1,31.9 Z" />
+              <path
+                  android:fillColor="#0E1320"
+                  android:pathData="M41,39 H70 A2.5,2.5 0 0,1 72.5,41.5 V74.5 A2.5,2.5 0 0,1 70,77 H41 A2.5,2.5 0 0,1 38.5,74.5 V41.5 A2.5,2.5 0 0,1 41,39 Z" />
+              <path
+                  android:fillColor="#38BDF8"
+                  android:pathData="M55.5,45.5 A12.5,12.5 0 1,0 55.5,70.5 A12.5,12.5 0 1,0 55.5,45.5 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#7DD3FC"
+                  android:strokeAlpha="0.55"
+                  android:strokeWidth="1.0"
+                  android:pathData="M55.5,48.4 A9.6,9.6 0 1,0 55.5,67.6 A9.6,9.6 0 1,0 55.5,48.4 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#E0F2FE"
+                  android:strokeAlpha="0.72"
+                  android:strokeWidth="2.3"
+                  android:strokeLineCap="round"
+                  android:pathData="M48.1,54.5 A8.2,8.2 0 0,1 54.1,49.9" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#BAE6FD"
+                  android:strokeAlpha="0.50"
+                  android:strokeWidth="2.2"
+                  android:strokeLineCap="round"
+                  android:pathData="M62.9,61.5 A8.2,8.2 0 0,1 56.9,66.1" />
+              <path
+                  android:fillColor="#0B5FC7"
+                  android:pathData="M55.5,52.8 A5.2,5.2 0 1,0 55.5,63.2 A5.2,5.2 0 1,0 55.5,52.8 Z" />
+              <path
+                  android:fillColor="#0E1320"
+                  android:pathData="M55.5,54.8 A3.2,3.2 0 1,0 55.5,61.2 A3.2,3.2 0 1,0 55.5,54.8 Z" />
+              <path
+                  android:fillColor="#18FFFFFF"
+                  android:pathData="M41,39 H59 L38.5,63 V41.5 A2.5,2.5 0 0,1 41,39 Z" />
+          </vector>
+          XML
+          cat <<'XML' > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/reel_icon_bg" />
+              <foreground android:drawable="@drawable/reel_icon_fg" />
+          </adaptive-icon>
+          XML
+          cp android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+
+      - name: 웹 자산 동기화 및 디버그 APK 빌드
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          cd ..
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::APK 결과 파일을 찾을 수 없습니다: $APK_PATH"
+            exit 1
+          fi
+          cp "$APK_PATH" REEL-unlimited.apk
+          ls -lh REEL-unlimited.apk
+
+      - name: APK 아티팩트 업로드
+        uses: actions/upload-artifact@v7
+        with:
+          name: REEL-unlimited-apk
+          path: REEL-unlimited.apk
+          if-no-files-found: error
+          retention-days: 30
